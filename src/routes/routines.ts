@@ -1,0 +1,224 @@
+// ---------------------------------------------------------------------------
+// Rutiny asistentky — ranní brief a večerní shrnutí.
+//
+// GET  /assistant/briefs/latest      → { briefs: [{ kind, day, text, created_at }] } (dnešní)
+// POST /assistant/briefs/run {kind}  → vygeneruje hned (přepíše dnešní)
+// PUT  /assistant/context {tasks}    → desktop sem posílá přehled úkolů (žijí jen v něm)
+//
+// Plánovač běží v každé instanci gatewaye; unikátní klíč (kind, day) v Supabase
+// zaručí, že brief vznikne jednou. Instance bez připojené pošty/kalendáře
+// (cloud) čeká 10 minut, aby přednost dostala ta, která má víc dat.
+// ---------------------------------------------------------------------------
+
+import { Hono } from 'hono'
+import type { KeyStore } from '../types.ts'
+import { callClaude } from '../providers/claude.ts'
+import { callOpenAI } from '../providers/openai.ts'
+import { getSupabase } from '../supabase.ts'
+import { authMiddleware } from '../middleware/auth.ts'
+import { loadAssistantConfig, assistantPersona } from './assistant.ts'
+import { loadAccounts, collectUnread } from './mail.ts'
+
+export type BriefKind = 'morning' | 'evening'
+interface RoutineCfg { on: boolean; time: string }
+interface TaskSnapshot { overdue: string[]; today: string[]; open: number; at: string }
+
+const TZ = 'Europe/Prague'
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
+const DEFAULTS: Record<BriefKind, RoutineCfg> = {
+  morning: { on: true, time: '07:30' },
+  evening: { on: true, time: '21:30' },
+}
+const WINDOW_MIN = 180      // po této době se zmeškaný brief už negeneruje
+const CLOUD_DELAY_MIN = 10
+const PORT = process.env['GATEWAY_PORT'] ?? 4000
+
+function pragueNow(): { day: string; minutes: number; label: string } {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+    timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(new Date()).map(x => [x.type, x.value]))
+  return {
+    day: `${p['year']}-${p['month']}-${p['day']}`,
+    minutes: Number(p['hour']) * 60 + Number(p['minute']),
+    label: new Intl.DateTimeFormat('cs-CZ', { timeZone: TZ, weekday: 'long', day: 'numeric', month: 'long' }).format(new Date()),
+  }
+}
+
+export async function routineConfig(): Promise<Record<BriefKind, RoutineCfg>> {
+  const cfg = await loadAssistantConfig()
+  const raw = (cfg['routines'] && typeof cfg['routines'] === 'object' ? cfg['routines'] : {}) as Record<string, unknown>
+  const one = (k: BriefKind): RoutineCfg => {
+    const r = (raw[k] && typeof raw[k] === 'object' ? raw[k] : {}) as Record<string, unknown>
+    return { on: r['on'] !== false, time: typeof r['time'] === 'string' && TIME_RE.test(r['time']) ? r['time'] : DEFAULTS[k].time }
+  }
+  return { morning: one('morning'), evening: one('evening') }
+}
+
+async function loadTasks(): Promise<TaskSnapshot | null> {
+  const sb = getSupabase()
+  if (!sb) return null
+  const { data } = await sb.from('assistant_settings').select('config').eq('id', 'context').maybeSingle()
+  const t = (data?.config as { tasks?: TaskSnapshot } | undefined)?.tasks
+  return t && Array.isArray(t.overdue) && Array.isArray(t.today) ? t : null
+}
+
+async function gather(kind: BriefKind, day: string): Promise<string> {
+  const sb = getSupabase()
+  const lines: string[] = [`Datum: ${pragueNow().label}`]
+  const hasAccounts = loadAccounts().length > 0
+
+  if (hasAccounts) {
+    try {
+      const res = await fetch(`http://localhost:${PORT}/calendar/events?days=2`, { signal: AbortSignal.timeout(25_000) })
+      const { events = [] } = await res.json() as { events?: Array<{ title: string; start: string; allDay: boolean }> }
+      const dayOf = (iso: string) => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date(iso))
+      const hm = (iso: string) => new Intl.DateTimeFormat('cs-CZ', { timeZone: TZ, hour: '2-digit', minute: '2-digit' }).format(new Date(iso))
+      const tomorrow = dayOf(new Date(Date.now() + 86_400_000).toISOString())
+      const pick = kind === 'morning' ? day : tomorrow
+      const list = events.filter(e => dayOf(e.start) === pick)
+      lines.push(`KALENDÁŘ ${kind === 'morning' ? 'DNES' : 'ZÍTRA'} (${list.length}):\n` +
+        (list.map(e => `- ${e.allDay ? 'celý den' : hm(e.start)} ${e.title}`).join('\n') || '- nic'))
+    } catch { /* kalendář nedostupný — brief vznikne bez něj */ }
+    try {
+      const unread = await collectUnread(30)
+      // nula může znamenat i nedostupnou schránku — pak o poště raději mlčet
+      if (unread.length) lines.push(`NEPŘEČTENÉ MAILY: ${unread.length}\n` + unread.slice(0, 6).map(m => `- ${m.fromName || m.from}: ${m.subject}`).join('\n'))
+    } catch { /* */ }
+  }
+
+  if (sb) {
+    const { data: due } = await sb.from('commitments')
+      .select('title, to_person, direction, due_date').eq('status', 'pending').lte('due_date', day)
+      .order('due_date', { ascending: true }).limit(12)
+    const rows = (due ?? []) as Array<{ title: string; to_person: string | null; direction: string; due_date: string | null }>
+    lines.push(`ZÁVAZKY SPLATNÉ NEBO PO TERMÍNU (${rows.length}):\n` + (rows.map(r =>
+      `- ${r.direction === 'outbound' ? 'já' : (r.to_person ?? 'někdo')}: ${r.title}${r.due_date && r.due_date < day ? ' (po termínu)' : ''}`).join('\n') || '- žádné'))
+    if (kind === 'evening') {
+      const { data: done } = await sb.from('commitments').select('title').eq('status', 'done').gte('completed_at', `${day}T00:00:00`).limit(12)
+      const d = (done ?? []) as Array<{ title: string }>
+      lines.push(`DNES SPLNĚNÉ ZÁVAZKY (${d.length}):\n` + (d.map(r => `- ${r.title}`).join('\n') || '- žádné'))
+    }
+  }
+
+  const tasks = await loadTasks()
+  if (tasks) {
+    lines.push(`ÚKOLY PO TERMÍNU (${tasks.overdue.length}):\n` + (tasks.overdue.slice(0, 8).map(t => `- ${t}`).join('\n') || '- žádné'))
+    lines.push(`ÚKOLY NA DNEŠEK (${tasks.today.length}):\n` + (tasks.today.slice(0, 8).map(t => `- ${t}`).join('\n') || '- žádné'))
+  }
+  return lines.join('\n\n')
+}
+
+async function compose(kind: BriefKind, facts: string, keys: KeyStore): Promise<string> {
+  const persona = await assistantPersona('osobní AI asistent')
+  const system = `${persona}
+Píšeš ${kind === 'morning' ? 'ranní brief' : 'večerní shrnutí dne'}, který se přečte nahlas.
+Pravidla: nejvýš 6 vět mluvenou češtinou, žádné odrážky, nadpisy ani markdown. Vycházej jen z dodaných podkladů, nic si nevymýšlej; co v podkladech není, nezmiňuj. Mluv věcně a vřele, bez přikrášlování, rad do života a hodnocení dne. Prázdné kategorie (žádné úkoly, žádné závazky) vynech nebo shrň jedním slovem.
+${kind === 'morning'
+    ? 'Začni krátkým pozdravem, řekni, co je dnes v kalendáři, co hoří (po termínu) a kterou jednu věc udělat jako první.'
+    : 'Shrň, co se dnes povedlo, co zůstává otevřené, a co čeká zítra. Zakonči jednou klidnou větou na dobrou noc.'}`
+  const msgs = [{ role: 'user' as const, content: facts }]
+  if (keys.claude) {
+    try { return (await callClaude({ messages: msgs, system, model: 'claude-haiku-4-5-20251001', maxTokens: 500 }, keys.claude)).content.trim() } catch (e) {
+      if (!keys.openai) throw e
+    }
+  }
+  if (keys.openai) return (await callOpenAI({ messages: msgs, system, model: 'gpt-4o-mini', maxTokens: 500 }, keys.openai)).content.trim()
+  throw new Error('Chybí klíč pro jazykový model')
+}
+
+async function pushBrief(kind: BriefKind, text: string): Promise<void> {
+  const sb = getSupabase()
+  if (!sb) return
+  const { data: tokens } = await sb.from('push_tokens').select('token')
+  if (!tokens?.length) return
+  const cfg = await loadAssistantConfig()
+  const messages = (tokens as Array<{ token: string }>).map(({ token }) => ({
+    to: token, title: `${cfg.name}: ${kind === 'morning' ? 'ranní brief' : 'večerní shrnutí'}`,
+    body: text.slice(0, 170), data: { brief: kind },
+  }))
+  await fetch('https://exp.host/--/api/v2/push/send', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(messages),
+  }).catch(() => {})
+}
+
+/** Vygeneruje brief. force = přepíše dnešní; jinak vznikne jen pokud ještě není. */
+export async function runBrief(kind: BriefKind, keys: KeyStore, force = false): Promise<{ text: string; created: boolean }> {
+  const sb = getSupabase()
+  if (!sb) throw new Error('Supabase není nastavena')
+  const { day } = pragueNow()
+  if (!force) {
+    // zámek: prázdný řádek vloží jen první instance
+    const { error } = await sb.from('assistant_briefs').insert({ kind, day, text: '' })
+    if (error) return { text: '', created: false }
+  }
+  try {
+    const text = await compose(kind, await gather(kind, day), keys)
+    const { error } = await sb.from('assistant_briefs')
+      .upsert({ kind, day, text, created_at: new Date().toISOString() }, { onConflict: 'kind,day' })
+    if (error) throw new Error(error.message)
+    if (!force) await pushBrief(kind, text)
+    return { text, created: true }
+  } catch (e) {
+    if (!force) await sb.from('assistant_briefs').delete().eq('kind', kind).eq('day', day).eq('text', '')
+    throw e
+  }
+}
+
+export function startRoutines(keys: KeyStore): void {
+  const tick = async () => {
+    try {
+      const cfg = await routineConfig()
+      const { minutes } = pragueNow()
+      const delay = loadAccounts().length > 0 ? 0 : CLOUD_DELAY_MIN
+      for (const kind of ['morning', 'evening'] as BriefKind[]) {
+        const r = cfg[kind]
+        if (!r.on) continue
+        const [h, m] = r.time.split(':').map(Number) as [number, number]
+        const due = h * 60 + m + delay
+        if (minutes < due || minutes > due + WINDOW_MIN) continue
+        const res = await runBrief(kind, keys)
+        if (res.created) console.log(`[rutiny] ${kind} brief vytvořen`)
+      }
+    } catch (e) {
+      console.warn('[rutiny]', e instanceof Error ? e.message : e)
+    }
+  }
+  setInterval(() => void tick(), 60_000)
+  setTimeout(() => void tick(), 15_000)
+}
+
+export function routineRoutes(keys: KeyStore) {
+  const app = new Hono()
+
+  app.get('/briefs/latest', async (c) => {
+    const sb = getSupabase()
+    if (!sb) return c.json({ briefs: [] })
+    const { data } = await sb.from('assistant_briefs').select('kind, day, text, created_at')
+      .eq('day', pragueNow().day).neq('text', '').order('created_at', { ascending: false })
+    return c.json({ briefs: data ?? [], routines: await routineConfig() })
+  })
+
+  app.post('/briefs/run', authMiddleware, async (c) => {
+    const body = await c.req.json<{ kind?: string }>().catch(() => null)
+    const kind: BriefKind = body?.kind === 'evening' ? 'evening' : 'morning'
+    try {
+      const { text } = await runBrief(kind, keys, true)
+      return c.json({ kind, day: pragueNow().day, text })
+    } catch (e) {
+      return c.json({ error: e instanceof Error ? e.message : String(e) }, 502)
+    }
+  })
+
+  app.put('/context', authMiddleware, async (c) => {
+    const body = await c.req.json<{ tasks?: { overdue?: unknown; today?: unknown; open?: unknown } }>().catch(() => null)
+    const list = (v: unknown) => (Array.isArray(v) ? v.map(x => String(x).slice(0, 160)).slice(0, 30) : [])
+    if (!body?.tasks) return c.json({ error: 'tasks required' }, 400)
+    const tasks: TaskSnapshot = { overdue: list(body.tasks.overdue), today: list(body.tasks.today), open: Number(body.tasks.open) || 0, at: new Date().toISOString() }
+    const sb = getSupabase()
+    if (!sb) return c.json({ persisted: false })
+    const { error } = await sb.from('assistant_settings').upsert({ id: 'context', config: { tasks }, updated_at: tasks.at })
+    return error ? c.json({ error: error.message }, 502) : c.json({ persisted: true })
+  })
+
+  return app
+}

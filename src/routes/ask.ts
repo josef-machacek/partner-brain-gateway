@@ -11,6 +11,7 @@ import { callOpenAI } from '../providers/openai.ts'
 import { callClaude } from '../providers/claude.ts'
 import { getSupabase } from '../supabase.ts'
 import { memoryStore } from './capture.ts'
+import { assistantPersona } from './assistant.ts'
 
 async function callAI(systemPrompt: string, userMsg: string, keys: KeyStore): Promise<string> {
   const msgs = [{ role: 'user' as const, content: userMsg }]
@@ -67,7 +68,7 @@ export function askRoutes(keys: KeyStore) {
     }
 
     const today = new Date().toISOString().slice(0, 10)
-    const systemPrompt = `Jsi Partner — osobní AI asistent. Dnes je ${today}.
+    const systemPrompt = `${await assistantPersona()} Dnes je ${today}.
 Máš přístup k zachyceným poznámkám, závazkům a akcím uživatele.
 Odpovídej česky, stručně a konkrétně. Pokud informace nemáš, řekni to.`
 

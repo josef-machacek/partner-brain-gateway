@@ -30,6 +30,8 @@ import { captureRoutes }       from './routes/capture.ts'
 import { priorityRoutes }      from './routes/priority.ts'
 import { askRoutes }           from './routes/ask.ts'
 import { brainRoutes }         from './routes/brain.ts'
+import { assistantRoutes }     from './routes/assistant.ts'
+import { routineRoutes, startRoutines } from './routes/routines.ts'
 import { ollamaStatus, DEFAULT_OLLAMA_URL, DEFAULT_OLLAMA_MODEL } from './providers/ollama.ts'
 import { drainAlerts } from './alerts.ts'
 
@@ -84,6 +86,9 @@ app.route('/capture',       captureRoutes(keys))
 app.route('/priority',      priorityRoutes(keys))
 app.route('/ask',           askRoutes(keys))
 app.route('/brain',         brainRoutes(keys))
+app.route('/assistant',     assistantRoutes())
+app.route('/assistant',     routineRoutes(keys))
+startRoutines(keys)
 // Partner Voice compat: /v1/captures → same handler
 app.route('/v1/captures',   captureRoutes(keys))
 

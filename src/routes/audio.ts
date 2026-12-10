@@ -2,6 +2,28 @@ import { Hono } from 'hono'
 import { openAITTS, openAISTT } from '../providers/openai.ts'
 import { callElevenLabs }       from '../providers/elevenlabs.ts'
 import type { KeyStore, TTSRequest, STTRequest } from '../types.ts'
+import { loadAssistantConfig } from './assistant.ts'
+
+// Hlasy dostupné na každém tarifu ElevenLabs — záloha, když zvolený hlas tarif nedovolí.
+const VOICE_F = 'kIlcjzuo6CyT7P5qkQYg'   // Aneta — česká, ženský
+const VOICE_M = 'pNInz6obpgDQGcFmaJgB'   // Adam
+
+async function elevenLabsWithFallback(body: TTSRequest, apiKey: string): Promise<ArrayBuffer> {
+  const cfg = await loadAssistantConfig()
+  const fallback = cfg.gender === 'm' ? VOICE_M : VOICE_F
+  const configured = typeof cfg['voiceId'] === 'string' && cfg['voiceId'] ? cfg['voiceId'] : fallback
+  const voice = body.voice || configured
+  console.log(`[tts] hlas ${voice}${body.voice ? ' (z požadavku)' : ' (z identity asistentky)'}`)
+  try {
+    return await callElevenLabs({ ...body, voice }, apiKey)
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    const voiceProblem = /subscription_required|voice_not_found|only_for_creator/.test(msg)
+    if (!voiceProblem || voice === fallback) throw e
+    console.warn(`[tts] hlas ${voice} není dostupný, používám záložní ${fallback}`)
+    return callElevenLabs({ ...body, voice: fallback }, apiKey)
+  }
+}
 
 export function audioRoutes(keys: KeyStore) {
   const app = new Hono()
@@ -16,7 +38,7 @@ export function audioRoutes(keys: KeyStore) {
     try {
       let audio: ArrayBuffer
       if (provider === 'elevenlabs' && keys.elevenlabs) {
-        audio = await callElevenLabs(body, keys.elevenlabs)
+        audio = await elevenLabsWithFallback(body, keys.elevenlabs)
       } else if (keys.openai) {
         audio = await openAITTS(body, keys.openai)
       } else {

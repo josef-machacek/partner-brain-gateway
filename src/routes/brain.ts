@@ -18,6 +18,7 @@ import type { KeyStore } from '../types.ts'
 import { callClaude } from '../providers/claude.ts'
 import { callOpenAI } from '../providers/openai.ts'
 import { getSupabase } from '../supabase.ts'
+import { assistantPersona } from './assistant.ts'
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -549,7 +550,7 @@ Vrať POUZE text zprávy, žádný komentář.`
         if (data?.length) {
           // Generate answer from top results
           const context = data.map(r => r.content).join('\n\n---\n\n')
-          const answerPrompt = `Jsi Partner Brain. Odpověz na otázku uživatele na základě kontextu z jeho poznámek a porad.
+          const answerPrompt = `${await assistantPersona('osobní AI asistent s pamětí porad a závazků')} Odpověz na otázku uživatele na základě kontextu z jeho poznámek a porad.
 Odpovídej česky, stručně a konkrétně.
 
 KONTEXT:
@@ -576,7 +577,7 @@ OTÁZKA: ${body.query}`
         .map((r: { category: string; title: string; summary: string | null }) => `[${r.category}] ${r.title}: ${r.summary ?? ''}`)
         .join('\n')
 
-      const answerPrompt = `Jsi Partner Brain. Odpověz na otázku uživatele.
+      const answerPrompt = `${await assistantPersona('osobní AI asistent s pamětí porad a závazků')} Odpověz na otázku uživatele.
 KONTEXT: ${context || '(žádné relevantní záznamy)'}
 OTÁZKA: ${body.query}`
 

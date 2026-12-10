@@ -83,13 +83,35 @@ async function userEmail(accessToken: string): Promise<string> {
 }
 
 // ── IMAP klient (heslo NEBO oauth accessToken) ───────────────────────────────
+// Srozumitelná příčina selhání účtu (místo holého „Socket timeout").
+function imapHint(acc: MailAccount, msg: string): string {
+  const m = (msg || '').toLowerCase()
+  if (m.includes('oauth refresh')) return msg   // už klasifikováno v newClient
+  if (m.includes('timeout')) {
+    return acc.type === 'google-oauth'
+      ? `socket timeout — zřejmě vypnuté IMAP v Gmailu nebo neplatný OAuth (přepoj účet: /mail/oauth/start)`
+      : `socket timeout — iCloud/me.com vyžaduje app-specific heslo (appleid.apple.com → Zabezpečení)`
+  }
+  if (m.includes('auth') || m.includes('invalid') || m.includes('login') || m.includes('credential')) {
+    return `odmítnuté přihlášení — obnov heslo / OAuth (${msg})`
+  }
+  return msg
+}
+
 async function newClient(acc: MailAccount): Promise<ImapFlow> {
-  const auth = acc.type === 'google-oauth'
-    ? { user: acc.email, accessToken: await refreshAccess(acc.refreshToken!) }
-    : { user: acc.email, pass: acc.password! }
+  let auth: { user: string; accessToken: string } | { user: string; pass: string }
+  if (acc.type === 'google-oauth') {
+    let token: string
+    try { token = await refreshAccess(acc.refreshToken!) }
+    catch (e) { throw new Error(`OAuth refresh selhal (token odvolán/expiroval — přepoj účet): ${(e as Error).message}`) }
+    auth = { user: acc.email, accessToken: token }
+  } else {
+    auth = { user: acc.email, pass: acc.password! }
+  }
   return new ImapFlow({
     host: acc.host, port: acc.port, secure: true, auth, logger: false, emitLogs: false,
-    connectionTimeout: 15_000, greetingTimeout: 10_000, socketTimeout: 30_000,
+    // Kratší timeouty: jeden padlý účet neblokuje odpověď půl minuty.
+    connectionTimeout: 8_000, greetingTimeout: 6_000, socketTimeout: 12_000,
   })
 }
 
@@ -119,11 +141,14 @@ async function readSnippet(stream: NodeJS.ReadableStream, html: boolean): Promis
 }
 
 async function fetchUnreadFor(acc: MailAccount, limit: number): Promise<StoredMsg[]> {
-  const client = await newClient(acc)
+  let client: ImapFlow
+  try { client = await newClient(acc) }
+  catch (e) { console.error(`[imap] ${acc.email}: ${imapHint(acc, (e as Error).message)}`); throw e }
   // Zachyť unhandled error eventy — bez toho zabíjí celý Node.js process
-  client.on('error', (err: Error) => { console.error(`[imap] ${acc.email} error:`, err.message) })
+  client.on('error', (err: Error) => { console.error(`[imap] ${acc.email}: ${imapHint(acc, err.message)}`) })
   const out: StoredMsg[] = []
-  await client.connect()
+  try { await client.connect() }
+  catch (e) { await client.logout().catch(() => {}); throw e }
   const lock = await client.getMailboxLock('INBOX')
   try {
     const uids = await client.search({ seen: false }, { uid: true })
@@ -159,7 +184,7 @@ export async function collectUnread(limit = 25): Promise<StoredMsg[]> {
   if (cache && Date.now() - cache.at < CACHE_MS) return cache.msgs.slice(0, limit)
   const accounts = loadAccounts()
   const per = Math.max(5, Math.ceil(limit / Math.max(1, accounts.length)) + 3)
-  const results = await Promise.allSettled(accounts.map(a => withTimeout(fetchUnreadFor(a, per), 40_000, [] as StoredMsg[])))
+  const results = await Promise.allSettled(accounts.map(a => withTimeout(fetchUnreadFor(a, per), 15_000, [] as StoredMsg[])))
   const msgs = results.flatMap(r => r.status === 'fulfilled' ? r.value : [])
     .sort((a, b) => b.date.localeCompare(a.date)).slice(0, limit)
   cache = { at: Date.now(), msgs }
@@ -169,17 +194,20 @@ export async function collectUnread(limit = 25): Promise<StoredMsg[]> {
 // Načte posledních N zpráv z INBOX bez ohledu na přečtení (pro CEO Inbox).
 // Rychlá verze: jen envelope (bez stahování těla) aby se nepřekročil socket timeout.
 async function fetchRecentFor(acc: MailAccount, limit: number): Promise<StoredMsg[]> {
-  const client = await newClient(acc)
-  client.on('error', (err: Error) => { console.error(`[imap] ${acc.email}:`, err.message) })
+  let client: ImapFlow
+  try { client = await newClient(acc) }
+  catch (e) { console.error(`[imap] ${acc.email}: ${imapHint(acc, (e as Error).message)}`); throw e }
+  client.on('error', (err: Error) => { console.error(`[imap] ${acc.email}: ${imapHint(acc, err.message)}`) })
   const out: StoredMsg[] = []
-  await client.connect()
+  try { await client.connect() }
+  catch (e) { await client.logout().catch(() => {}); throw e }
   const lock = await client.getMailboxLock('INBOX')
   try {
     // Hledej zprávy z posledních 7 dní — vrátí UIDs
     const since = new Date()
     since.setDate(since.getDate() - 7)
-    const uids = await client.search({ since }, { uid: true })
-    if (!uids?.length) return out
+    const uids = (await client.search({ since }, { uid: true })) || []
+    if (!uids.length) return out
     // Vezmi jen posledních `limit` (nejvyšší UID = nejnovější)
     const take = uids.slice(-limit)
     // Fetch jen envelope (předmět, odesílatel, datum) — bez těla, rychlé
@@ -204,7 +232,7 @@ export async function collectRecent(limit = 30): Promise<StoredMsg[]> {
   if (recentCache && Date.now() - recentCache.at < RECENT_CACHE_MS) return recentCache.msgs.slice(0, limit)
   const accounts = loadAccounts()
   const per = Math.max(8, Math.ceil(limit / Math.max(1, accounts.length)) + 5)
-  const results = await Promise.allSettled(accounts.map(a => withTimeout(fetchRecentFor(a, per), 45_000, [] as StoredMsg[])))
+  const results = await Promise.allSettled(accounts.map(a => withTimeout(fetchRecentFor(a, per), 15_000, [] as StoredMsg[])))
   const msgs = results.flatMap(r => r.status === 'fulfilled' ? r.value : [])
     .sort((a, b) => b.date.localeCompare(a.date)).slice(0, limit)
   recentCache = { at: Date.now(), msgs }
