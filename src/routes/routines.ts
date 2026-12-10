@@ -4,6 +4,8 @@
 // GET  /assistant/briefs/latest      → { briefs: [{ kind, day, text, created_at }] } (dnešní)
 // POST /assistant/briefs/run {kind}  → vygeneruje hned (přepíše dnešní)
 // PUT  /assistant/context {tasks}    → desktop sem posílá přehled úkolů (žijí jen v něm)
+// POST /assistant/ask {question, history?} → krátká mluvená odpověď nad dnešními
+//                                       podklady (pro telefon, kde neběží desktopový mozek)
 //
 // Plánovač běží v každé instanci gatewaye; unikátní klíč (kind, day) v Supabase
 // zaručí, že brief vznikne jednou. Instance bez připojené pošty/kalendáře
@@ -204,6 +206,46 @@ export function routineRoutes(keys: KeyStore) {
     try {
       const { text } = await runBrief(kind, keys, true)
       return c.json({ kind, day: pragueNow().day, text })
+    } catch (e) {
+      return c.json({ error: e instanceof Error ? e.message : String(e) }, 502)
+    }
+  })
+
+  app.post('/ask', authMiddleware, async (c) => {
+    const body = await c.req.json<{ question?: unknown; history?: unknown }>().catch(() => null)
+    const question = String(body?.question ?? '').trim().slice(0, 1000)
+    if (!question) return c.json({ error: 'question required' }, 400)
+    const history = (Array.isArray(body?.history) ? body.history : []).slice(-6).flatMap((t) => {
+      const o = (t && typeof t === 'object' ? t : {}) as Record<string, unknown>
+      const q = String(o['question'] ?? '').slice(0, 600), a = String(o['answer'] ?? '').slice(0, 900)
+      return q && a ? [{ role: 'user' as const, content: q }, { role: 'assistant' as const, content: a }] : []
+    })
+    try {
+      const { day, label, minutes } = pragueNow()
+      const facts = await gather('morning', day)
+      const sb = getSupabase()
+      const { data: briefs } = sb
+        ? await sb.from('assistant_briefs').select('kind, text').eq('day', day).neq('text', '')
+        : { data: null }
+      const briefText = ((briefs ?? []) as Array<{ kind: string; text: string }>)
+        .map(b => `${b.kind === 'morning' ? 'RANNÍ BRIEF' : 'VEČERNÍ SHRNUTÍ'}: ${b.text}`).join('\n')
+      const hm = `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`
+      const system = `${await assistantPersona('osobní AI asistent')}
+Je ${label}, ${hm}. Odpověď se přečte nahlas z telefonu: nejvýš čtyři věty mluvenou češtinou, bez odrážek, nadpisů a markdownu.
+O programu, úkolech, závazcích a poště mluv jen podle podkladů níže; co v nich není, nevymýšlej a řekni, že to odsud nevidíš. Na obecné otázky odpověz normálně.
+
+PODKLADY:
+${facts}${briefText ? `\n\n${briefText}` : ''}`
+      const messages = [...history, { role: 'user' as const, content: question }]
+      let answer = ''
+      if (keys.claude) {
+        try { answer = (await callClaude({ messages, system, model: 'claude-haiku-4-5-20251001', maxTokens: 500 }, keys.claude)).content.trim() } catch (e) {
+          if (!keys.openai) throw e
+        }
+      }
+      if (!answer && keys.openai) answer = (await callOpenAI({ messages, system, model: 'gpt-4o-mini', maxTokens: 500 }, keys.openai)).content.trim()
+      if (!answer) throw new Error('Chybí klíč pro jazykový model')
+      return c.json({ answer })
     } catch (e) {
       return c.json({ error: e instanceof Error ? e.message : String(e) }, 502)
     }
