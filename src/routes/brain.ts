@@ -19,6 +19,7 @@ import { callClaude } from '../providers/claude.ts'
 import { callOpenAI } from '../providers/openai.ts'
 import { getSupabase } from '../supabase.ts'
 import { assistantPersona } from './assistant.ts'
+import { authMiddleware } from '../middleware/auth.ts'
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -87,6 +88,33 @@ async function embed(text: string, openaiKey: string): Promise<number[] | null> 
     console.warn('[brain] embed error:', e)
     return null
   }
+}
+
+/** Rozdělí delší text na části po odstavcích (embedding bere jen začátek textu). */
+function chunkText(text: string, max = 3000): string[] {
+  const out: string[] = []
+  let cur = ''
+  for (const para of text.split(/\n{2,}/)) {
+    if (cur && cur.length + para.length + 2 > max) { out.push(cur); cur = '' }
+    if (para.length > max) {
+      if (cur) { out.push(cur); cur = '' }
+      for (let i = 0; i < para.length; i += max) out.push(para.slice(i, i + max))
+    } else cur = cur ? `${cur}\n\n${para}` : para
+  }
+  if (cur.trim()) out.push(cur)
+  return out
+}
+
+/** Sémanticky dohledá relevantní kusy sdílené paměti (prázdné pole, když není čím hledat). */
+export async function recallBrain(query: string, keys: KeyStore, limit = 4): Promise<string[]> {
+  const sb = getSupabase()
+  if (!sb || !keys.openai) return []
+  const vector = await embed(query, keys.openai)
+  if (!vector) return []
+  const { data } = await sb.rpc('match_brain_items', {
+    query_embedding: vector, match_count: limit, match_threshold: 0.3,
+  }) as { data: Array<{ content: string }> | null }
+  return (data ?? []).map(r => r.content.slice(0, 1800))
 }
 
 // ── Extract commitments from transcript ───────────────────────────────────
@@ -611,6 +639,59 @@ OTÁZKA: ${body.query}`
 
     if (error) return c.json({ error: error.message }, 500)
     return c.json({ id: (data as { id: string }).id }, 201)
+  })
+
+  // POST /brain/recall { query, limit? } — jen dohledané úryvky paměti, bez odpovědi modelu
+  app.post('/recall', authMiddleware, async (c) => {
+    const body = await c.req.json<{ query?: string; limit?: number }>().catch(() => null)
+    const query = String(body?.query ?? '').trim().slice(0, 1000)
+    if (!query) return c.json({ error: 'query required' }, 400)
+    return c.json({ items: await recallBrain(query, keys, Math.min(Number(body?.limit) || 4, 8)).catch(() => []) })
+  })
+
+  // GET /brain/memory?source=… — co je ve sdílené paměti z daného zdroje (pro synchronizaci)
+  app.get('/memory', authMiddleware, async (c) => {
+    const sb = getSupabase()
+    if (!sb) return c.json({ error: 'Supabase not configured' }, 503)
+    const source = c.req.query('source') ?? ''
+    const { data, error } = await sb.from('brain_items').select('metadata').eq('metadata->>source', source).limit(5000)
+    if (error) return c.json({ error: error.message }, 500)
+    const items: Record<string, string> = {}
+    for (const r of (data ?? []) as Array<{ metadata: Record<string, unknown> }>) {
+      items[String(r.metadata['name'])] = String(r.metadata['hash'] ?? '')
+    }
+    return c.json({ items })
+  })
+
+  // PUT /brain/memory { source, name, text, hash, description? } — nahradí jednu poznámku
+  // DELETE přes prázdný text. Sdílená paměť: zapisuje do ní Claude i aplikace, čte Eywa.
+  app.put('/memory', authMiddleware, async (c) => {
+    const body = await c.req.json<{ source?: string; name?: string; text?: string; hash?: string; description?: string }>().catch(() => null)
+    const source = String(body?.source ?? '').slice(0, 60), name = String(body?.name ?? '').slice(0, 120)
+    if (!source || !name) return c.json({ error: 'source and name required' }, 400)
+    const sb = getSupabase()
+    if (!sb) return c.json({ error: 'Supabase not configured' }, 503)
+    if (!keys.openai) return c.json({ error: 'OpenAI key required for embeddings' }, 503)
+
+    const text = String(body?.text ?? '').trim()
+    const chunks = text ? chunkText(text) : []
+    const rows: Array<Record<string, unknown>> = []
+    for (const [i, chunk] of chunks.entries()) {
+      const content = `[${name}${body?.description ? ` — ${body.description}` : ''}]\n${chunk}`
+      const vector = await embed(content, keys.openai)
+      if (!vector) return c.json({ error: 'Embedding failed' }, 502)
+      rows.push({
+        user_id: 'local', content, embedding: `[${vector.join(',')}]`,
+        metadata: { source, name, hash: body?.hash ?? '', part: i, parts: chunks.length },
+      })
+    }
+    const del = await sb.from('brain_items').delete().eq('metadata->>source', source).eq('metadata->>name', name)
+    if (del.error) return c.json({ error: del.error.message }, 500)
+    if (rows.length) {
+      const { error } = await sb.from('brain_items').insert(rows)
+      if (error) return c.json({ error: error.message }, 500)
+    }
+    return c.json({ name, chunks: rows.length })
   })
 
   // POST /brain/push-token — ulož Expo push token pro odesílání notifikací

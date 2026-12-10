@@ -20,6 +20,7 @@ import { getSupabase } from '../supabase.ts'
 import { authMiddleware } from '../middleware/auth.ts'
 import { loadAssistantConfig, assistantPersona } from './assistant.ts'
 import { loadAccounts, collectUnread } from './mail.ts'
+import { recallBrain } from './brain.ts'
 
 export type BriefKind = 'morning' | 'evening'
 interface RoutineCfg { on: boolean; time: string }
@@ -222,7 +223,7 @@ export function routineRoutes(keys: KeyStore) {
     })
     try {
       const { day, label, minutes } = pragueNow()
-      const facts = await gather('morning', day)
+      const [facts, memory] = await Promise.all([gather('morning', day), recallBrain(question, keys).catch(() => [])])
       const sb = getSupabase()
       const { data: briefs } = sb
         ? await sb.from('assistant_briefs').select('kind, text').eq('day', day).neq('text', '')
@@ -232,10 +233,10 @@ export function routineRoutes(keys: KeyStore) {
       const hm = `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`
       const system = `${await assistantPersona('osobní AI asistent')}
 Je ${label}, ${hm}. Odpověď se přečte nahlas z telefonu: nejvýš čtyři věty mluvenou češtinou, bez odrážek, nadpisů a markdownu.
-O programu, úkolech, závazcích a poště mluv jen podle podkladů níže; co v nich není, nevymýšlej a řekni, že to odsud nevidíš. Na obecné otázky odpověz normálně.
+O programu, úkolech, závazcích, poště, firmách a projektech mluv jen podle podkladů a paměti níže; co v nich není, nevymýšlej a řekni, že to odsud nevidíš. Na obecné otázky odpověz normálně.
 
 PODKLADY:
-${facts}${briefText ? `\n\n${briefText}` : ''}`
+${facts}${briefText ? `\n\n${briefText}` : ''}${memory.length ? `\n\nZ PAMĚTI (dlouhodobé poznámky o uživateli, jeho firmách a projektech; mohou být starší):\n${memory.join('\n---\n')}` : ''}`
       const messages = [...history, { role: 'user' as const, content: question }]
       let answer = ''
       if (keys.claude) {
