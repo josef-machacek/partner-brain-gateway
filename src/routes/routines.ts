@@ -65,9 +65,30 @@ async function loadTasks(): Promise<TaskSnapshot | null> {
   return t && Array.isArray(t.overdue) && Array.isArray(t.today) ? t : null
 }
 
+interface SleepSnapshot { day: string; minutes: number; deep: number; rem: number; awake: number; from: string | null; to: string | null }
+
+async function loadSleep(): Promise<SleepSnapshot | null> {
+  const sb = getSupabase()
+  if (!sb) return null
+  const { data } = await sb.from('assistant_settings').select('config').eq('id', 'sleep').maybeSingle()
+  const s = (data as { config?: SleepSnapshot } | null)?.config
+  return s && typeof s.day === 'string' && s.minutes > 0 ? s : null
+}
+
+function sleepLine(s: SleepSnapshot): string {
+  const dur = (m: number) => `${Math.floor(m / 60)} h ${m % 60} min`
+  const hm = (iso: string | null) => (iso ? new Intl.DateTimeFormat('cs-CZ', { timeZone: TZ, hour: '2-digit', minute: '2-digit' }).format(new Date(iso)) : '')
+  const parts = [s.deep ? `hluboký ${dur(s.deep)}` : '', s.rem ? `REM ${dur(s.rem)}` : '', s.awake ? `vzhůru ${s.awake} min` : ''].filter(Boolean)
+  return `SPÁNEK DNES V NOCI (z Apple Zdraví): ${dur(s.minutes)}${parts.length ? ` (${parts.join(', ')})` : ''}${s.from && s.to ? `, od ${hm(s.from)} do ${hm(s.to)}` : ''}`
+}
+
 async function gather(kind: BriefKind, day: string): Promise<string> {
   const sb = getSupabase()
   const lines: string[] = [`Datum: ${pragueNow().label}`]
+  if (kind === 'morning') {
+    const sleep = await loadSleep().catch(() => null)
+    if (sleep && sleep.day === day) lines.push(sleepLine(sleep))
+  }
   const hasAccounts = loadAccounts().length > 0
 
   if (hasAccounts) {
@@ -117,7 +138,7 @@ async function compose(kind: BriefKind, facts: string, keys: KeyStore): Promise<
 Píšeš ${kind === 'morning' ? 'ranní brief' : 'večerní shrnutí dne'}, který se přečte nahlas.
 Pravidla: nejvýš 6 vět mluvenou češtinou, žádné odrážky, nadpisy ani markdown. Vycházej jen z dodaných podkladů, nic si nevymýšlej; co v podkladech není, nezmiňuj. Mluv věcně a vřele, bez přikrášlování, rad do života a hodnocení dne. Prázdné kategorie (žádné úkoly, žádné závazky) vynech nebo shrň jedním slovem.
 ${kind === 'morning'
-    ? 'Začni krátkým pozdravem, řekni, co je dnes v kalendáři, co hoří (po termínu) a kterou jednu věc udělat jako první.'
+    ? 'Začni krátkým pozdravem. Když je v podkladech spánek, řekni jednou větou, kolik hodin uživatel spal (bez hodnocení a rad). Pak řekni, co je dnes v kalendáři, co hoří (po termínu) a kterou jednu věc udělat jako první.'
     : 'Shrň, co se dnes povedlo, co zůstává otevřené, a co čeká zítra. Zakonči jednou klidnou větou na dobrou noc.'}`
   const msgs = [{ role: 'user' as const, content: facts }]
   if (keys.claude) {
@@ -373,6 +394,21 @@ Nejvýš 3 návrhy, jen ty, které mají oporu v podkladech (opakují se v úkol
       return c.json({ error: e instanceof Error ? e.message : String(e) }, 502)
     }
   })
+
+  // PUT /assistant/sleep — souhrn spánku z iPhonu (Apple Zdraví); GET vrací poslední
+  app.put('/sleep', authMiddleware, async (c) => {
+    const b = await c.req.json<Record<string, unknown>>().catch(() => null)
+    const n = (v: unknown, max: number) => Math.min(max, Math.max(0, Math.round(Number(v) || 0)))
+    const day = String(b?.['day'] ?? '')
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !n(b?.['minutes'], 1440)) return c.json({ error: 'day and minutes required' }, 400)
+    const iso = (v: unknown) => { const d = new Date(String(v ?? '')); return Number.isNaN(d.getTime()) ? null : d.toISOString() }
+    const sleep: SleepSnapshot = { day, minutes: n(b?.['minutes'], 1440), deep: n(b?.['deep'], 1440), rem: n(b?.['rem'], 1440), awake: n(b?.['awake'], 1440), from: iso(b?.['from']), to: iso(b?.['to']) }
+    const sb = getSupabase()
+    if (!sb) return c.json({ persisted: false })
+    const { error } = await sb.from('assistant_settings').upsert({ id: 'sleep', config: sleep, updated_at: new Date().toISOString() })
+    return error ? c.json({ error: error.message }, 502) : c.json({ persisted: true })
+  })
+  app.get('/sleep', authMiddleware, async (c) => c.json({ sleep: await loadSleep() }))
 
   app.put('/context', authMiddleware, async (c) => {
     const body = await c.req.json<{ tasks?: { overdue?: unknown; today?: unknown; open?: unknown } }>().catch(() => null)
