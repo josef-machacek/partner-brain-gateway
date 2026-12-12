@@ -30,6 +30,7 @@ import { captureRoutes }       from './routes/capture.ts'
 import { priorityRoutes }      from './routes/priority.ts'
 import { askRoutes }           from './routes/ask.ts'
 import { brainRoutes }         from './routes/brain.ts'
+import { notesRoutes } from './routes/notes.ts'
 import { assistantRoutes }     from './routes/assistant.ts'
 import { routineRoutes, startRoutines } from './routes/routines.ts'
 import { ollamaStatus, DEFAULT_OLLAMA_URL, DEFAULT_OLLAMA_MODEL } from './providers/ollama.ts'
@@ -86,6 +87,7 @@ app.route('/capture',       captureRoutes(keys))
 app.route('/priority',      priorityRoutes(keys))
 app.route('/ask',           askRoutes(keys))
 app.route('/brain',         brainRoutes(keys))
+app.route('/notes',         notesRoutes(keys))
 app.route('/assistant',     assistantRoutes())
 app.route('/assistant',     routineRoutes(keys))
 startRoutines(keys)

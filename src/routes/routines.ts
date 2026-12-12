@@ -21,6 +21,7 @@ import { authMiddleware } from '../middleware/auth.ts'
 import { loadAssistantConfig, assistantPersona } from './assistant.ts'
 import { loadAccounts, collectUnread } from './mail.ts'
 import { recallBrain, rememberNote } from './brain.ts'
+import { looksLikeNotes, notesCommand } from './notes.ts'
 
 export type BriefKind = 'morning' | 'evening'
 interface RoutineCfg { on: boolean; time: string }
@@ -235,7 +236,7 @@ export function routineRoutes(keys: KeyStore) {
 
   app.post('/ask', authMiddleware, async (c) => {
     const body = await c.req.json<{ question?: unknown; history?: unknown }>().catch(() => null)
-    const question = String(body?.question ?? '').trim().slice(0, 1000)
+    const question = String(body?.question ?? '').trim().slice(0, 4000)
     if (!question) return c.json({ error: 'question required' }, 400)
     const history = (Array.isArray(body?.history) ? body.history : []).slice(-6).flatMap((t) => {
       const o = (t && typeof t === 'object' ? t : {}) as Record<string, unknown>
@@ -247,6 +248,13 @@ export function routineRoutes(keys: KeyStore) {
     if (mem) {
       const ok = await rememberNote(mem[1]!.trim(), c.req.header('Authorization') ?? '')
       return c.json({ answer: ok ? 'Mám to v paměti.' : 'Zapsat do paměti se teď nepodařilo, zkus to prosím znovu.' })
+    }
+    // poznámky: čtení, zápis, diktát a úpravy řeší zvlášť (s nástroji nad úložištěm)
+    if (looksLikeNotes(question, history.length ? history[history.length - 1]!.content : '')) {
+      try {
+        const out = await notesCommand(question, history, keys)
+        if (out) return c.json({ answer: out.answer, notesChanged: out.changed })
+      } catch (e) { console.warn('[notes] command failed:', e instanceof Error ? e.message : e) }
     }
     try {
       const { day, label, minutes } = pragueNow()

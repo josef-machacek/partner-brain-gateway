@@ -154,22 +154,27 @@ async function fetchUnreadFor(acc: MailAccount, limit: number): Promise<StoredMs
     const uids = await client.search({ seen: false }, { uid: true })
     const take = (uids || []).slice(-limit)
     if (take.length) {
+      // Nejdřív posbírat hlavičky, až potom stahovat náhledy: stahování uvnitř
+      // běžícího fetch se v imapflow zasekne (čeká na dokončení téhož fetch).
+      const parts = new Map<number, { part: string; html: boolean }>()
       for await (const m of client.fetch(take, { uid: true, envelope: true, bodyStructure: true }, { uid: true })) {
         const from = m.envelope?.from?.[0]
-        let preview = ''
-        try {
-          const tp = findTextPart(m.bodyStructure)
-          if (tp) {
-            const dl = await client.download(String(m.uid), tp.part, { uid: true })
-            if (dl?.content) preview = await readSnippet(dl.content, tp.html)
-          }
-        } catch { /* preview je bonus, ne nutnost */ }
+        const tp = findTextPart(m.bodyStructure)
+        if (tp) parts.set(m.uid, tp)
         out.push({
           account: acc.email, uid: m.uid,
           from: from?.address ?? '', fromName: from?.name ?? from?.address ?? '',
           subject: m.envelope?.subject ?? '(bez předmětu)',
-          date: (m.envelope?.date ?? new Date()).toISOString(), preview,
+          date: (m.envelope?.date ?? new Date()).toISOString(), preview: '',
         })
+      }
+      for (const msg of out) {
+        const tp = parts.get(msg.uid)
+        if (!tp) continue
+        try {
+          const dl = await client.download(String(msg.uid), tp.part, { uid: true })
+          if (dl?.content) msg.preview = await readSnippet(dl.content, tp.html)
+        } catch { /* náhled je bonus, ne nutnost */ }
       }
     }
   } finally { lock.release(); await client.logout().catch(() => {}) }
