@@ -214,6 +214,7 @@ type Msg = { role: 'user' | 'assistant'; content: unknown }
 
 const DICT_ACTIVE = /^Diktuj\b|Pokračuj, nebo řekni hotovo\.\s*$/
 const QUOTED = /[„"“]([^„"“”]{1,200})[“”"]/
+const DICT_START = /^(?:pros[ií]m\s+)?(?:zapi[šs]|zapsat|napi[šs]|nadiktuju|za[čc]ni (?:ps[aá]t|zapisovat))\s+(?:si\s+|mi\s+)*(?:novou\s+)?pozn[aá]mk\w*(?:\s+do\s+(?:slo[žz]ky\s+)?(.+?))?(?:[\s,]+(?:a\s+)?(?:za[čc]nu|budu|za[čc][ií]n[aá]m)\s+diktovat)?[\s.!]*$/i
 const DICT_STOP = /^\s*(a\s+)?(hotovo|konec|kone[cč] diktov[aá]n[ií]|sta[cč][ií]|to je v[sš]echno|to je v[sš]e|dost|ulo[zž] to)[\s.!]*$/i
 
 /** Diktování běží bez modelu: co uživatel řekne, zapíše se doslova. null = diktát neběží. */
@@ -254,6 +255,17 @@ export async function notesCommand(
   if (!getSupabase()) return null
   const dictated = await dictation(question, history)
   if (dictated) return dictated
+  // „zapiš poznámku do složky X (a začnu diktovat)“ bez obsahu → rovnou diktování, bez modelu
+  const start = DICT_START.exec(question)
+  if (start) {
+    const f = (start[1] ?? '').trim().replace(/[.,!]+$/, '')
+    if (!f.includes(':') && f.split(/\s+/).length <= 5) {
+      const s0 = new NotesSession()
+      await s0.load()
+      await s0.run('start_dictation', { folder: f })
+      return { answer: s0.final!, changed: false }
+    }
+  }
   if (!keys.claude) return null
   const session = new NotesSession()
   await session.load()
