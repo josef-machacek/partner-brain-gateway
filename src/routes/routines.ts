@@ -6,6 +6,10 @@
 // PUT  /assistant/context {tasks}    → desktop sem posílá přehled úkolů (žijí jen v něm)
 // POST /assistant/ask {question, history?} → krátká mluvená odpověď nad dnešními
 //                                       podklady (pro telefon, kde neběží desktopový mozek)
+// PUT  /assistant/brain-feed {kind, text, day?} → podklady z brainu na serveru; posílají je
+//                                       naplánované úlohy Clauda (ranní briefing, follow-upy,
+//                                       večerní zápis, týdenní souhrn, měsíční údržba)
+// GET  /assistant/brain-feed          → co je uloženo
 //
 // Plánovač běží v každé instanci gatewaye; unikátní klíč (kind, day) v Supabase
 // zaručí, že brief vznikne jednou. Instance bez připojené pošty/kalendáře
@@ -83,6 +87,50 @@ function sleepLine(s: SleepSnapshot): string {
   return `SPÁNEK DNES V NOCI (z Apple Zdraví): ${dur(s.minutes)}${parts.length ? ` (${parts.join(', ')})` : ''}${s.from && s.to ? `, od ${hm(s.from)} do ${hm(s.to)}` : ''}`
 }
 
+// --- Podklady z brainu na serveru -------------------------------------------
+// Jeden řádek assistant_settings (id 'brain_feed'), pod každým druhem poslední zápis.
+const FEED = {
+  morning:   { label: 'RANNÍ BRIEFING Z BRAINU', maxAgeDays: 0 },
+  followups: { label: 'FOLLOW-UPY K VYŘÍZENÍ (z brainu a pošty)', maxAgeDays: 0 },
+  evening:   { label: 'ZÁPIS DNE Z BRAINU', maxAgeDays: 1 },
+  weekly:    { label: 'TÝDENNÍ SOUHRN PROJEKTŮ', maxAgeDays: 6 },
+  monthly:   { label: 'MĚSÍČNÍ ÚDRŽBA SERVERU', maxAgeDays: 3 },
+} as const
+type FeedKind = keyof typeof FEED
+interface FeedItem { day: string; text: string; at: string }
+type Feed = Partial<Record<FeedKind, FeedItem>>
+const FEED_TEXT_MAX = 6000
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/
+
+async function loadFeed(): Promise<Feed> {
+  const sb = getSupabase()
+  if (!sb) return {}
+  const { data } = await sb.from('assistant_settings').select('config').eq('id', 'brain_feed').maybeSingle()
+  const raw = (data?.config && typeof data.config === 'object' ? data.config : {}) as Record<string, unknown>
+  const out: Feed = {}
+  for (const k of Object.keys(FEED) as FeedKind[]) {
+    const v = raw[k] as Partial<FeedItem> | undefined
+    if (v && typeof v.text === 'string' && v.text && typeof v.day === 'string' && DAY_RE.test(v.day)) {
+      out[k] = { day: v.day, text: v.text, at: typeof v.at === 'string' ? v.at : '' }
+    }
+  }
+  return out
+}
+
+/** Čerstvé podklady z brainu jako odstavce pro model; starší než maxAgeDays se vynechají. */
+export function feedLines(feed: Feed, day: string): string[] {
+  const age = (d: string) => Math.round((Date.parse(`${day}T00:00:00Z`) - Date.parse(`${d}T00:00:00Z`)) / 86_400_000)
+  const lines: string[] = []
+  for (const k of Object.keys(FEED) as FeedKind[]) {
+    const item = feed[k]
+    if (!item) continue
+    const a = age(item.day)
+    if (a < 0 || a > FEED[k].maxAgeDays) continue
+    lines.push(`${FEED[k].label}${a === 0 ? '' : a === 1 ? ' (včera)' : ` (${item.day})`}:\n${item.text.slice(0, 2500)}`)
+  }
+  return lines
+}
+
 async function gather(kind: BriefKind, day: string): Promise<string> {
   const sb = getSupabase()
   const lines: string[] = [`Datum: ${pragueNow().label}`]
@@ -130,6 +178,7 @@ async function gather(kind: BriefKind, day: string): Promise<string> {
     lines.push(`ÚKOLY PO TERMÍNU (${tasks.overdue.length}):\n` + (tasks.overdue.slice(0, 8).map(t => `- ${t}`).join('\n') || '- žádné'))
     lines.push(`ÚKOLY NA DNEŠEK (${tasks.today.length}):\n` + (tasks.today.slice(0, 8).map(t => `- ${t}`).join('\n') || '- žádné'))
   }
+  lines.push(...feedLines(await loadFeed().catch(() => ({})), day))
   return lines.join('\n\n')
 }
 
@@ -434,6 +483,23 @@ Nejvýš 3 návrhy, jen ty, které mají oporu v podkladech (opakují se v úkol
     const { error } = await sb.from('assistant_settings').upsert({ id: 'context', config: { tasks }, updated_at: tasks.at })
     return error ? c.json({ error: error.message }, 502) : c.json({ persisted: true })
   })
+
+  // PUT /assistant/brain-feed { kind, text, day? } — podklady z brainu od naplánovaných úloh
+  app.put('/brain-feed', authMiddleware, async (c) => {
+    const b = await c.req.json<Record<string, unknown>>().catch(() => null)
+    const kind = String(b?.['kind'] ?? '') as FeedKind
+    const text = String(b?.['text'] ?? '').trim().slice(0, FEED_TEXT_MAX)
+    const day = b?.['day'] === undefined ? pragueNow().day : String(b['day'])
+    if (!(kind in FEED) || !text || !DAY_RE.test(day)) return c.json({ error: 'kind, text (and valid day) required' }, 400)
+    const sb = getSupabase()
+    if (!sb) return c.json({ persisted: false })
+    const at = new Date().toISOString()
+    const feed = await loadFeed()
+    feed[kind] = { day, text, at }
+    const { error } = await sb.from('assistant_settings').upsert({ id: 'brain_feed', config: feed, updated_at: at })
+    return error ? c.json({ error: error.message }, 502) : c.json({ persisted: true, kind, day, chars: text.length })
+  })
+  app.get('/brain-feed', authMiddleware, async (c) => c.json({ feed: await loadFeed() }))
 
   return app
 }
