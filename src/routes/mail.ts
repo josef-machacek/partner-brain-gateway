@@ -41,7 +41,12 @@ function writeJson(path: string, data: unknown): void {
 }
 export const loadAccounts = () => readJson<MailAccount[]>(ACCOUNTS, [])
 const saveAccounts = (l: MailAccount[]) => writeJson(ACCOUNTS, l)
-const loadOAuthCfg = () => readJson<{ clientId?: string; clientSecret?: string }>(OAUTH, {})
+const loadOAuthCfg = (): { clientId?: string; clientSecret?: string } => {
+  const f = readJson<{ clientId?: string; clientSecret?: string }>(OAUTH, {})
+  if (f.clientId) return f
+  // cloud (Render): OAuth klient z proměnné prostředí
+  try { return JSON.parse(process.env['GOOGLE_OAUTH_JSON'] || '{}') } catch { return {} }
+}
 
 function detectHost(email: string): { host: string; port: number } | null {
   const d = (email.split('@')[1] || '').toLowerCase()

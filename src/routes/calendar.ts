@@ -5,6 +5,10 @@
 
 import { Hono } from 'hono'
 import { loadAccounts, refreshAccess, type MailAccount } from './mail.ts'
+import { getSupabase } from '../supabase.ts'
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 export interface CalEvent {
   account: string
@@ -140,11 +144,45 @@ function parseIcsDate(v: string): string {
 
 // ── Čtení napříč účty (sdílí /events i Eywa) ─────────────────────────────────
 const isIcloud = (a: MailAccount) => /icloud|me\.com|mac\.com/.test(a.host) || /icloud|me\.com|mac\.com/.test(a.email)
+// Přístupy ke kalendářům: Mac je má v souboru a zrcadlí je do Supabase (tabulka
+// calendar_credentials, jen service role), cloud (Render, bez souboru) si je odtud načte.
+let cloudAccounts: MailAccount[] = []
+let cloudAt = 0
 export function calendarAccounts(): MailAccount[] {
-  return loadAccounts().filter(a => a.type === 'google-oauth' || isIcloud(a))
+  const local = loadAccounts()
+  return (local.length ? local : cloudAccounts).filter(a => a.type === 'google-oauth' || isIcloud(a))
 }
+async function syncCredentials(): Promise<void> {
+  const sb = getSupabase(); if (!sb) return
+  const local = loadAccounts().filter(a => a.type === 'google-oauth' || isIcloud(a))
+  if (local.length) {
+    let oauth: unknown = null
+    try { oauth = JSON.parse(readFileSync(join(homedir(), '.config/partner-voice/google-oauth.json'), 'utf8')) } catch { /* bez Google */ }
+    const now = new Date().toISOString()
+    const rows = local.map(a => ({ id: a.email, data: a, updated_at: now }))
+    if (oauth) rows.push({ id: '_google_oauth', data: oauth as MailAccount, updated_at: now })
+    const { error } = await sb.from('calendar_credentials').upsert(rows)
+    if (error) console.warn('[calendar] sync přístupů selhal:', error.message)
+    return
+  }
+  if (Date.now() - cloudAt < 5 * 60_000) return
+  const { data, error } = await sb.from('calendar_credentials').select('id, data')
+  if (error) { console.warn('[calendar] načtení přístupů selhalo:', error.message); return }
+  const rows = (data ?? []) as Array<{ id: string; data: Record<string, unknown> }>
+  const oauth = rows.find(r => r.id === '_google_oauth')
+  if (oauth) process.env['GOOGLE_OAUTH_JSON'] = JSON.stringify(oauth.data)
+  cloudAccounts = rows.filter(r => r.id !== '_google_oauth').map(r => r.data as unknown as MailAccount)
+  cloudAt = Date.now()
+}
+export async function ensureCalendarAccounts(): Promise<MailAccount[]> {
+  await syncCredentials().catch(e => console.warn('[calendar] přístupy:', e))
+  return calendarAccounts()
+}
+setTimeout(() => { void syncCredentials().catch(() => {}) }, 5_000)
+setInterval(() => { void syncCredentials().catch(() => {}) }, 10 * 60_000)
+
 export async function fetchEvents(timeMin: string, timeMax: string) {
-  const accounts = calendarAccounts()
+  const accounts = await ensureCalendarAccounts()
   const results = await Promise.allSettled(accounts.map(a =>
     a.type === 'google-oauth' ? googleEvents(a, timeMin, timeMax) : icloudEvents(a, timeMin, timeMax)))
   const events = results.flatMap(r => r.status === 'fulfilled' ? r.value : [])

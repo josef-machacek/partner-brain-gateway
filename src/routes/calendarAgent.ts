@@ -7,7 +7,7 @@
 import type { KeyStore } from '../types.ts'
 import { assistantPersona } from './assistant.ts'
 import {
-  calendarAccounts, fetchEvents, createEvent, updateEvent, deleteEvent, icloudCalendars,
+  calendarAccounts, ensureCalendarAccounts, fetchEvents, createEvent, updateEvent, deleteEvent, icloudCalendars,
   type CalEvent, type NewEvent,
 } from './calendar.ts'
 
@@ -166,7 +166,7 @@ export async function calendarCommand(
   const last = history.filter(m => m.role === 'assistant').map(m => m.content.trim()).pop() ?? ''
   const confirmed = await confirmation(question, last)
   if (confirmed) return confirmed
-  if (!calendarAccounts().length) {
+  if (!(await ensureCalendarAccounts()).length) {
     // cloudová gateway nemá přístupy ke kalendářům (zůstávají na Macu) — nic nepředstírat
     if (/zapi[šs]|p[řr]esu[nň]|sma[žz]|napl[aá]nuj|zablokuj|zalo[žz]|p[řr]idej/i.test(question))
       return { answer: 'Do kalendáře odsud zapisovat neumím, kalendáře mám připojené jen v Eywě na Macu. Řekni mi to prosím tam.' }
