@@ -29,7 +29,7 @@ const DIR = join(homedir(), '.config', 'partner-voice')
 const ACCOUNTS = join(DIR, 'mail-accounts.json')
 const OAUTH = join(DIR, 'google-oauth.json')
 const REDIRECT = 'http://127.0.0.1:4000/mail/oauth/callback'
-const SCOPES = 'openid email https://mail.google.com/ https://www.googleapis.com/auth/calendar.readonly'
+const SCOPES = 'openid email https://mail.google.com/ https://www.googleapis.com/auth/calendar'
 
 function readJson<T>(path: string, fallback: T): T {
   try { return JSON.parse(readFileSync(path, 'utf8')) as T } catch { return fallback }

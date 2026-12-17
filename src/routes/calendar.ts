@@ -14,6 +14,8 @@ export interface CalEvent {
   end:     string   // ISO
   allDay:  boolean
   location?: string
+  calendar?: string   // název kalendáře (iCloud)
+  href?:     string   // URL .ics souboru (iCloud) — pro úpravu/smazání
 }
 
 let cache: { at: number; events: CalEvent[] } | null = null
@@ -63,7 +65,7 @@ function allHrefs(xml: string): string[] {
   return [...xml.matchAll(/<[a-z0-9]*:?href[^>]*>([^<]+)<\/[a-z0-9]*:?href>/gi)].map(m => m[1].trim())
 }
 
-async function icloudEvents(acc: MailAccount, timeMin: string, timeMax: string): Promise<CalEvent[]> {
+async function icloudDiscover(acc: MailAccount): Promise<{ homeOrigin: string; cals: Array<{ href: string; name: string }> }> {
   const base = 'https://caldav.icloud.com'
   // 1) principal
   const p = await dav(base + '/', 'PROPFIND',
@@ -81,14 +83,26 @@ async function icloudEvents(acc: MailAccount, timeMin: string, timeMax: string):
   const list = await dav(homeUrl, 'PROPFIND',
     `<A:propfind xmlns:A="DAV:"><A:prop><A:resourcetype/><A:displayname/></A:prop></A:propfind>`, acc, '1')
   const NOISE = /sv[aá]tk|j?menin|narozenin|holiday|birthday|svatky|siri|us holiday|czech|reminders/i
-  const calHrefs = [...list.matchAll(/<[a-z0-9]*:?response[^>]*>([\s\S]*?)<\/[a-z0-9]*:?response>/gi)]
-    .filter(m => /calendar/i.test(m[1]) && !/<[a-z0-9]*:?resourcetype\s*\/>/i.test(m[1]))
+  const cals = [...list.matchAll(/<[a-z0-9]*:?response[^>]*>([\s\S]*?)<\/[a-z0-9]*:?response>/gi)]
+    .filter(m => /<([a-z0-9]+:)?calendar(\s[^>]*)?\/>/i.test(m[1]))   // jen skutečné kalendáře (ne domovská složka, inbox, outbox)
     .filter(m => !NOISE.test(firstMatch(m[1], 'displayname') || ''))
-    .map(m => allHrefs(m[1])[0]).filter(Boolean)
+    .map(m => ({ href: allHrefs(m[1])[0] || '', name: firstMatch(m[1], 'displayname') || 'Kalendář' }))
+    .filter(c => c.href)
+  return { homeOrigin, cals }
+}
+
+export async function icloudCalendars(acc: MailAccount): Promise<Array<{ url: string; name: string }>> {
+  const { homeOrigin, cals } = await icloudDiscover(acc)
+  return cals.map(c => ({ url: c.href.startsWith('http') ? c.href : homeOrigin + c.href, name: c.name }))
+}
+
+async function icloudEvents(acc: MailAccount, timeMin: string, timeMax: string): Promise<CalEvent[]> {
+  const { homeOrigin, cals } = await icloudDiscover(acc)
   // 4) REPORT každý kalendář (expand = server rozvine opakující se události na reálná data)
   const out: CalEvent[] = []
   const fmt = (iso: string) => iso.replace(/[-:]/g, '').replace(/\.\d+/, '').replace(/T/, 'T').slice(0, 15) + 'Z'
-  for (const href of calHrefs) {
+  for (const cal of cals) {
+    const href = cal.href
     const calUrl = href.startsWith('http') ? href : homeOrigin + href
     let xml: string
     try {
@@ -96,7 +110,9 @@ async function icloudEvents(acc: MailAccount, timeMin: string, timeMax: string):
         `<C:calendar-query xmlns:A="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><A:prop><C:calendar-data><C:expand start="${fmt(timeMin)}" end="${fmt(timeMax)}"/></C:calendar-data></A:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:time-range start="${fmt(timeMin)}" end="${fmt(timeMax)}"/></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>`,
         acc, '1')
     } catch { continue }
-    for (const block of xml.split(/BEGIN:VEVENT/).slice(1)) {
+    for (const resp of xml.split(/<[a-z0-9]*:?response[\s>]/i).slice(1)) {
+    const evHref = allHrefs(resp)[0] || ''
+    for (const block of resp.split(/BEGIN:VEVENT/).slice(1)) {
       const ics = 'BEGIN:VEVENT' + block.split('END:VEVENT')[0]
       const g = (k: string) => { const m = ics.match(new RegExp(`${k}[^:\\n]*:([^\\r\\n]+)`)); return m ? m[1].trim() : '' }
       const dtStart = g('DTSTART'); if (!dtStart) continue
@@ -106,7 +122,9 @@ async function icloudEvents(acc: MailAccount, timeMin: string, timeMax: string):
         title: g('SUMMARY') || '(bez názvu)',
         start: parseIcsDate(dtStart), end: parseIcsDate(g('DTEND') || dtStart),
         allDay, location: g('LOCATION') || undefined,
+        calendar: cal.name, href: evHref ? (evHref.startsWith('http') ? evHref : homeOrigin + evHref) : undefined,
       })
+    }
     }
   }
   return out
@@ -120,6 +138,116 @@ function parseIcsDate(v: string): string {
   return iso
 }
 
+// ── Čtení napříč účty (sdílí /events i Eywa) ─────────────────────────────────
+const isIcloud = (a: MailAccount) => /icloud|me\.com|mac\.com/.test(a.host) || /icloud|me\.com|mac\.com/.test(a.email)
+export function calendarAccounts(): MailAccount[] {
+  return loadAccounts().filter(a => a.type === 'google-oauth' || isIcloud(a))
+}
+export async function fetchEvents(timeMin: string, timeMax: string) {
+  const accounts = calendarAccounts()
+  const results = await Promise.allSettled(accounts.map(a =>
+    a.type === 'google-oauth' ? googleEvents(a, timeMin, timeMax) : icloudEvents(a, timeMin, timeMax)))
+  const events = results.flatMap(r => r.status === 'fulfilled' ? r.value : [])
+    .sort((a, b) => a.start.localeCompare(b.start))
+  const errors = results.map((r, i) => r.status === 'rejected'
+    ? { email: accounts[i]?.email ?? '', error: String((r as PromiseRejectedResult).reason) } : null)
+    .filter((x): x is { email: string; error: string } => !!x)
+  return { events, errors }
+}
+
+// ── Zápis ────────────────────────────────────────────────────────────────────
+export interface NewEvent { title: string; start: string; end: string; allDay: boolean; location?: string; calendar?: string }
+
+/** „2026-12-18T10:00“ (pražský čas) → ISO v UTC. */
+export function pragueToUtc(local: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?/.exec(local)
+  if (!m) throw new Error(`neplatné datum: ${local}`)
+  const guess = Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!, +(m[4] ?? 0), +(m[5] ?? 0))
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Prague', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    .formatToParts(new Date(guess)).map(x => [x.type, x.value]))
+  const shown = Date.UTC(+p['year']!, +p['month']! - 1, +p['day']!, +p['hour']!, +p['minute']!)
+  return new Date(guess - (shown - guess)).toISOString()
+}
+const nextDay = (d: string) => new Date(Date.parse(d.slice(0, 10) + 'T00:00:00Z') + 86_400_000).toISOString().slice(0, 10)
+
+async function googleFetch(acc: MailAccount, path: string, init: RequestInit = {}) {
+  const token = await refreshAccess(acc.refreshToken!)
+  const r = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events' + path, {
+    ...init, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+  })
+  if (r.status === 204) return {}
+  const j = await r.json().catch(() => ({})) as { id?: string; error?: { message?: string } }
+  if (!r.ok) {
+    const msg = j.error?.message || `google calendar ${r.status}`
+    if (/insufficient/i.test(msg)) throw new Error(`Účet ${acc.email} má jen oprávnění ke čtení — je potřeba ho znovu připojit v Nastavení → Poštovní účty.`)
+    throw new Error(msg)
+  }
+  return j
+}
+function googleBody(ev: NewEvent) {
+  return ev.allDay
+    ? { summary: ev.title, location: ev.location, start: { date: ev.start.slice(0, 10) }, end: { date: ev.end && ev.end.slice(0, 10) > ev.start.slice(0, 10) ? ev.end.slice(0, 10) : nextDay(ev.start) } }
+    : { summary: ev.title, location: ev.location, start: { dateTime: pragueToUtc(ev.start) }, end: { dateTime: pragueToUtc(ev.end) } }
+}
+
+const icsEsc = (t: string) => t.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\n/g, '\\n')
+const icsUtc = (iso: string) => iso.replace(/[-:]/g, '').replace(/\.\d+/, '').slice(0, 15) + 'Z'
+function icsBody(uid: string, ev: NewEvent): string {
+  const when = ev.allDay
+    ? [`DTSTART;VALUE=DATE:${ev.start.slice(0, 10).replace(/-/g, '')}`, `DTEND;VALUE=DATE:${(ev.end && ev.end.slice(0, 10) > ev.start.slice(0, 10) ? ev.end.slice(0, 10) : nextDay(ev.start)).replace(/-/g, '')}`]
+    : [`DTSTART:${icsUtc(pragueToUtc(ev.start))}`, `DTEND:${icsUtc(pragueToUtc(ev.end))}`]
+  return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Eywa//CS', 'BEGIN:VEVENT', `UID:${uid}`, `DTSTAMP:${icsUtc(new Date().toISOString())}`,
+    ...when, `SUMMARY:${icsEsc(ev.title)}`, ...(ev.location ? [`LOCATION:${icsEsc(ev.location)}`] : []), 'END:VEVENT', 'END:VCALENDAR', ''].join('\r\n')
+}
+async function davWrite(url: string, method: 'PUT' | 'DELETE', acc: MailAccount, body?: string, ifMatch?: boolean) {
+  const auth = 'Basic ' + Buffer.from(`${acc.email}:${acc.password}`).toString('base64')
+  const headers: Record<string, string> = { Authorization: auth }
+  if (body) headers['Content-Type'] = 'text/calendar; charset=utf-8'
+  if (method === 'PUT' && !ifMatch) headers['If-None-Match'] = '*'
+  const r = await fetch(url, { method, headers, body })
+  if (r.status >= 400) throw new Error(`iCloud ${method} ${r.status}`)
+}
+
+function account(email: string): MailAccount {
+  const a = calendarAccounts().find(x => x.email.toLowerCase() === email.toLowerCase())
+  if (!a) throw new Error(`Kalendář účtu ${email} neznám.`)
+  return a
+}
+
+export async function createEvent(email: string, ev: NewEvent): Promise<string> {
+  const acc = account(email)
+  cache = null
+  if (acc.type === 'google-oauth') {
+    const j = await googleFetch(acc, '', { method: 'POST', body: JSON.stringify(googleBody(ev)) }) as { id?: string }
+    return j.id ?? ''
+  }
+  const cals = await icloudCalendars(acc)
+  const cal = (ev.calendar && cals.find(c => c.name.toLowerCase() === ev.calendar!.toLowerCase())) || cals[0]
+  if (!cal) throw new Error('V iCloudu jsem nenašla žádný kalendář.')
+  const uid = `${crypto.randomUUID()}@eywa`
+  await davWrite(cal.url.replace(/\/?$/, '/') + encodeURIComponent(uid) + '.ics', 'PUT', acc, icsBody(uid, ev))
+  return uid
+}
+
+export async function updateEvent(email: string, ev: CalEvent, next: NewEvent): Promise<void> {
+  const acc = account(email)
+  cache = null
+  if (acc.type === 'google-oauth') {
+    await googleFetch(acc, '/' + encodeURIComponent(ev.id), { method: 'PATCH', body: JSON.stringify(googleBody(next)) })
+    return
+  }
+  if (!ev.href) throw new Error('Tuhle událost v iCloudu neumím upravit.')
+  await davWrite(ev.href, 'PUT', acc, icsBody(ev.id, next), true)
+}
+
+export async function deleteEvent(email: string, ev: CalEvent): Promise<void> {
+  const acc = account(email)
+  cache = null
+  if (acc.type === 'google-oauth') { await googleFetch(acc, '/' + encodeURIComponent(ev.id), { method: 'DELETE' }); return }
+  if (!ev.href) throw new Error('Tuhle událost v iCloudu neumím smazat.')
+  await davWrite(ev.href, 'DELETE', acc)
+}
+
 // ── Route ────────────────────────────────────────────────────────────────────
 export function calendarRoutes() {
   const app = new Hono()
@@ -130,17 +258,8 @@ export function calendarRoutes() {
     const now = new Date()
     const timeMin = now.toISOString()
     const timeMax = new Date(now.getTime() + days * 86_400_000).toISOString()
-    const accounts = loadAccounts()
-    const results = await Promise.allSettled(accounts.map(a =>
-      a.type === 'google-oauth' ? googleEvents(a, timeMin, timeMax)
-      : /icloud|me\.com|mac\.com/.test(a.host) || /icloud|me\.com|mac\.com/.test(a.email) ? icloudEvents(a, timeMin, timeMax)
-      : Promise.resolve([] as CalEvent[]),
-    ))
-    const events = results.flatMap(r => r.status === 'fulfilled' ? r.value : [])
-      .sort((a, b) => a.start.localeCompare(b.start))
+    const { events, errors } = await fetchEvents(timeMin, timeMax)
     cache = { at: Date.now(), events }
-    const errors = results.map((r, i) => r.status === 'rejected'
-      ? { email: accounts[i]?.email, error: String((r as PromiseRejectedResult).reason) } : null).filter(Boolean)
     return c.json({ events, errors })
   })
 

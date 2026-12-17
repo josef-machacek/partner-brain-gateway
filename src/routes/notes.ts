@@ -107,7 +107,7 @@ function appended(existing: string, add: string): string {
 
 /** Rychlý odhad, jestli se dotaz týká poznámek (ať se model nevolá zbytečně). */
 export function looksLikeNotes(question: string, lastAnswer = ''): boolean {
-  if (/^Diktuj\b|Pokračuj, nebo řekni hotovo\.\s*$|^Mám smazat /.test(lastAnswer.trim())) return true
+  if (/^Diktuj\b|Pokračuj, nebo řekni hotovo\.\s*$|^Mám smazat (?!událost)/.test(lastAnswer.trim())) return true
   return /pozn[aá]m|z[aá]pis|zapi[šs]|slo[žz][ck]|den[ií]k|nadiktuj|diktov|p[řr]ipi[šs]|dopi[šs]/i.test(question)
 }
 
@@ -232,7 +232,7 @@ async function deletion(
   question: string, history: Array<{ role: 'user' | 'assistant'; content: string }>,
 ): Promise<{ answer: string; changed: boolean } | null> {
   const last = history.filter(m => m.role === 'assistant').map(m => m.content.trim()).pop() ?? ''
-  if (!/^Mám smazat /.test(last)) return null
+  if (!/^Mám smazat (?!událost)/.test(last)) return null
   if (!DEL_YES.test(question)) return { answer: 'Dobře, nic nemažu.', changed: false }
   const session = new NotesSession()
   await session.load()

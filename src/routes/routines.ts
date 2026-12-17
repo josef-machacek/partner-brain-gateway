@@ -26,6 +26,7 @@ import { loadAssistantConfig, assistantPersona } from './assistant.ts'
 import { loadAccounts, collectUnread } from './mail.ts'
 import { recallBrain, rememberNote } from './brain.ts'
 import { looksLikeNotes, notesCommand } from './notes.ts'
+import { looksLikeCalendar, calendarCommand } from './calendarAgent.ts'
 
 export type BriefKind = 'morning' | 'evening'
 interface RoutineCfg { on: boolean; time: string }
@@ -304,6 +305,13 @@ export function routineRoutes(keys: KeyStore) {
         const out = await notesCommand(question, history, keys)
         if (out) return c.json({ answer: out.answer, notesChanged: out.changed })
       } catch (e) { console.warn('[notes] command failed:', e instanceof Error ? e.message : e) }
+    }
+    // kalendáře: čtení, zápis, přesun a mazání (zápis vždy až po potvrzení)
+    if (looksLikeCalendar(question, history.length ? history[history.length - 1]!.content : '')) {
+      try {
+        const out = await calendarCommand(question, history, keys)
+        if (out) return c.json({ answer: out.answer })
+      } catch (e) { console.warn('[calendar] command failed:', e instanceof Error ? e.message : e) }
     }
     try {
       const { day, label, minutes } = pragueNow()
